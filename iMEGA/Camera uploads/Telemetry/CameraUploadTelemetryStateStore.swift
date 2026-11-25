@@ -2,8 +2,13 @@ import Foundation
 
 /// Keeps the telemetry state in a file, so what a run or wake-up counted can be sent after iOS ends the app.
 struct CameraUploadTelemetryStateStore {
-    private let fileURL = CameraUploadTelemetryFileSink.defaultDirectoryURL
-        .appendingPathComponent("state.json", isDirectory: false)
+    private let fileURL: URL
+
+    init(
+        fileURL: URL = CameraUploadTelemetryFileSink.defaultDirectoryURL.appendingPathComponent("state.json", isDirectory: false)
+    ) {
+        self.fileURL = fileURL
+    }
 
     func load() -> CameraUploadTelemetryState? {
         guard let data = try? Data(contentsOf: fileURL) else { return nil }

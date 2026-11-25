@@ -35,9 +35,10 @@ import UIKit
     }
 
     private let sink: any CameraUploadTelemetrySink
+    private let chargingReader: @MainActor @Sendable () -> Bool
     private let pipeline = CameraUploadPipelineMonitor()
     private let queue = DispatchQueue(label: "nz.mega.cameraUpload.telemetry", qos: .utility)
-    private let stateStore = CameraUploadTelemetryStateStore()
+    private let stateStore: CameraUploadTelemetryStateStore
     private let userProperties: CameraUploadTelemetryUserProperties
 
     // MARK: - State, accessed only on `queue`
@@ -66,8 +67,17 @@ import UIKit
     /// Set once in `start()` on the main thread.
     private var notificationObservers: [any NSObjectProtocol] = []
 
-    init(sink: some CameraUploadTelemetrySink) {
+    /// - Parameters:
+    ///   - stateStore: Where the state is kept across launches.
+    ///   - chargingReader: Reads whether the device is charging, `UIDevice` if nil.
+    init(
+        sink: some CameraUploadTelemetrySink,
+        stateStore: CameraUploadTelemetryStateStore = CameraUploadTelemetryStateStore(),
+        chargingReader: (@MainActor @Sendable () -> Bool)? = nil
+    ) {
         self.sink = sink
+        self.stateStore = stateStore
+        self.chargingReader = chargingReader ?? { CameraUploadTelemetry.readIsCharging() }
         userProperties = CameraUploadTelemetryUserProperties(sink: sink)
         super.init()
     }
@@ -98,17 +108,7 @@ import UIKit
             userProperties.refresh()
         }
         observeSystemNotifications()
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                refreshMainThreadState(isInBackground: UIApplication.shared.applicationState == .background)
-            }
-        } else {
-            DispatchQueue.main.async { [self] in
-                MainActor.assumeIsolated {
-                    refreshMainThreadState(isInBackground: UIApplication.shared.applicationState == .background)
-                }
-            }
-        }
+        refreshMainThreadStateFromAnyThread(readsAppState: true)
     }
 
     /// The app is about to terminate while it may be in a run, e.g. swiped away while still running in the background.
@@ -118,6 +118,11 @@ import UIKit
             endRun(isInBackground ? .endedInBackground : .killed, at: Date())
         }
         sink.waitUntilWritten()
+    }
+
+    /// Blocks until the work queued so far has run, for tests that check what was sent.
+    func waitUntilQueuedWorkIsDone() {
+        queue.sync { }
     }
 
     /// Background time ran out, so iOS may suspend the app at any moment. The run is not ended here: the app often
@@ -212,6 +217,8 @@ import UIKit
         perform { [self] in
             startWake(type, at: date)
         }
+        // A process woken from suspension still holds the charging state it read before.
+        refreshMainThreadStateFromAnyThread(readsAppState: false)
     }
 
     /// The background refresh or processing task was completed before its time ran out.
@@ -472,8 +479,8 @@ import UIKit
             parameters.merge(pipelineNow()) { $1 }
             parameters.merge(deviceNow(includingThermalState: false)) { $1 }
             parameters["trigger"] = .string(newState > oldState ? "escalation" : "de_escalation")
-            parameters["from_thermal_state"] = .int(oldState)
-            parameters["to_thermal_state"] = .int(newState)
+            parameters["from_thermal_state"] = .category(oldState)
+            parameters["to_thermal_state"] = .category(newState)
             parameters["progress_view_visible"] = .bool(isProgressViewVisible)
             sink.logEvent("cu_thermal_change", parameters: parameters)
         }
@@ -547,34 +554,60 @@ import UIKit
         notificationObservers.append(observer)
     }
 
-    /// Reads the values only available on the main thread and hands them to the queue.
+    /// Calls `refreshMainThreadState` on the main thread: at once when already on it, otherwise soon after.
+    /// - Parameter readsAppState: Whether to also take the app state from `UIApplication`, as at launch.
+    private func refreshMainThreadStateFromAnyThread(readsAppState: Bool) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                refreshMainThreadState(isInBackground: readsAppState ? UIApplication.shared.applicationState == .background : nil)
+            }
+        } else {
+            DispatchQueue.main.async { [self] in
+                MainActor.assumeIsolated {
+                    refreshMainThreadState(isInBackground: readsAppState ? UIApplication.shared.applicationState == .background : nil)
+                }
+            }
+        }
+    }
+
+    /// Reads the values only available on the main thread and hands them to the queue. Not private, so tests can
+    /// move the app between the foreground and the background.
     /// - Parameter newIsInBackground: The new app state, or nil to leave it unchanged.
     @MainActor
-    private func refreshMainThreadState(isInBackground newIsInBackground: Bool?) {
-        let charging = Self.readIsCharging()
+    func refreshMainThreadState(isInBackground newIsInBackground: Bool?) {
+        let charging = chargingReader()
         queue.async { [self] in
-            isCharging = charging
-            guard let newIsInBackground, newIsInBackground != isInBackground else { return }
+            // A run or wake-up iOS suspended ends with what it last saw, before this reading replaces any of it.
             let now = Date()
             endRunIfSuspended(now: now)
             endWakeIfSuspended(now: now)
-            isInBackground = newIsInBackground
-            if newIsInBackground {
-                hasRunInBackground = true
-                updateRun { $0.wentBackground = true }
-                startPeriodIfNeeded(at: now)
-            } else {
-                hasBeenInForeground = true
-                updateRun { $0.backgroundTimeExpiredAt = nil }
-                // Operations interrupted by a suspension carry on as soon as the app is back, before the raised
-                // concurrency is noted, so the foreground is noted here.
-                pendingTriggers["foreground"] = now
-                endWake(.appOpened, at: now)
-                // A time away left by an earlier process, with this one opened straight into the foreground.
-                endPeriod(hasRunInBackground ? .appOpened : .relaunched, at: now)
-                hasRunInBackground = false
-                userProperties.refresh()
+            isCharging = charging
+            // startWake may have taken its device snapshot before this reading arrived.
+            if state.wake != nil {
+                state.wake?.lastDeviceNow = deviceNow(includingThermalState: true)
+                schedulePersist()
             }
+            if let newIsInBackground, newIsInBackground != isInBackground {
+                isInBackground = newIsInBackground
+                if newIsInBackground {
+                    hasRunInBackground = true
+                    updateRun { $0.wentBackground = true }
+                    startPeriodIfNeeded(at: now)
+                } else {
+                    hasBeenInForeground = true
+                    updateRun { $0.backgroundTimeExpiredAt = nil }
+                    // Operations interrupted by a suspension carry on as soon as the app is back, before the raised
+                    // concurrency is noted, so the foreground is noted here.
+                    pendingTriggers["foreground"] = now
+                    endWake(.appOpened, at: now)
+                    // A time away left by an earlier process, with this one opened straight into the foreground.
+                    endPeriod(hasRunInBackground ? .appOpened : .relaunched, at: now)
+                    hasRunInBackground = false
+                    userProperties.refresh()
+                }
+            }
+            // After the state change, so a period started just now counts this fresh reading.
+            updatePeriod { $0.noteCharging(charging, isInBackground: isInBackground, newIsInBackground: newIsInBackground) }
         }
     }
 
@@ -720,6 +753,7 @@ import UIKit
 
     private func startPeriodIfNeeded(at date: Date) {
         guard state.period == nil else { return }
+        // Charging is noted by the caller's fresh reading: isCharging may be from before the app was suspended.
         state.period = CameraUploadPeriodState(startedAt: date, backlogStart: backlogCount(mediaTypes: nil))
         persistNow()
     }

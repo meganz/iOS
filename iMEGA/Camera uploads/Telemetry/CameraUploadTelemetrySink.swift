@@ -6,8 +6,14 @@ enum CameraUploadTelemetryValue: Sendable, Equatable, Codable {
     case double(Double)
     case string(String)
 
+    /// "1" or "0" as text: GA4 leaves a custom dimension "(not set)" when its parameter is a number.
     static func bool(_ value: Bool) -> Self {
-        .int(value ? 1 : 0)
+        .string(value ? "1" : "0")
+    }
+
+    /// A number to group events by, such as a thermal level or an error code, as text for the same reason as `bool`.
+    static func category(_ value: Int) -> Self {
+        .string(String(value))
     }
 
     /// Rounds to one decimal, enough for seconds and percentages.

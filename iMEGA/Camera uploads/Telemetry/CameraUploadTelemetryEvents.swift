@@ -51,7 +51,7 @@ extension CameraUploadRunState {
         parameters["backlog_end"] = .int(backlogEnd)
         parameters["videos_handed_over"] = .int(videosHandedOver)
         parameters["videos_uploaded"] = .int(videosUploaded)
-        parameters["peak_thermal_state"] = .int(peakThermalState)
+        parameters["peak_thermal_state"] = .category(peakThermalState)
         parameters["serious_or_worse_s"] = .rounded(seriousOrWorseSeconds(until: date))
         parameters["thermal_changes"] = .int(thermalChanges)
         return parameters
@@ -93,16 +93,38 @@ extension CameraUploadPeriodState {
         at date: Date,
         backlogEnd: Int
     ) -> CameraUploadTelemetryParameters {
-        [
-            "duration_min": .rounded(max(date.timeIntervalSince(startedAt), 0) / 60),
+        let minutes = max(date.timeIntervalSince(startedAt), 0) / 60
+        return [
+            "duration_min": .rounded(minutes),
+            "duration_bucket": .string(Self.durationBucket(minutes: minutes)),
+            "charged_while_away": .bool(chargedWhileAway == true),
             "wake_count": .int(wakeCount),
             "cold_start_count": .int(coldStartCount),
             "handed_over": .int(handedOver),
             "uploaded": .int(uploaded),
             "backlog_start": .int(backlogStart),
             "backlog_end": .int(backlogEnd),
+            "backlog_cleared": .string(Self.backlogCleared(start: backlogStart, end: backlogEnd)),
             "ended_by": .string(reason.rawValue)
         ]
+    }
+
+    /// The time away as a range, so GA4 can group periods by length.
+    static func durationBucket(minutes: Double) -> String {
+        switch minutes {
+        case ..<10: "<10m"
+        case ..<60: "10m-1h"
+        case ..<240: "1h-4h"
+        case ..<480: "4h-8h"
+        default: "8h+"
+        }
+    }
+
+    /// "1" if files were waiting when the app went away and none were left when it came back, "0" if files were left,
+    /// "none" if nothing was waiting at either end.
+    static func backlogCleared(start: Int, end: Int) -> String {
+        if end > 0 { return "0" }
+        return start > 0 ? "1" : "none"
     }
 }
 
@@ -138,7 +160,7 @@ extension CameraUploadDeviceSnapshot {
             "low_power_mode": .bool(ProcessInfo.processInfo.isLowPowerModeEnabled)
         ]
         if let thermalState {
-            parameters["thermal_state"] = .int(thermalState)
+            parameters["thermal_state"] = .category(thermalState)
         }
         return parameters
     }

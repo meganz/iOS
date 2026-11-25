@@ -217,6 +217,9 @@ struct CameraUploadWakeState: Codable {
 struct CameraUploadPeriodState: Codable {
     let startedAt: Date
     let backlogStart: Int
+    /// Whether the device was seen charging while the app was away. Optional so a state saved by an earlier version
+    /// still decodes.
+    var chargedWhileAway: Bool?
     var wakeCount = 0
     var coldStartCount = 0
     var handedOver = 0
@@ -225,6 +228,16 @@ struct CameraUploadPeriodState: Codable {
     /// A short time away with nothing done only says the user switched apps for a moment, so it is not sent.
     func isWorthSending(endingAt date: Date) -> Bool {
         wakeCount > 0 || handedOver > 0 || uploaded > 0 || (backlogStart > 0 && date.timeIntervalSince(startedAt) >= 60)
+    }
+
+    /// Notes a reading of the charging state. Only a reading taken while the app is in the background counts: one taken
+    /// as the app comes back to the foreground is not part of the time away.
+    /// - Parameters:
+    ///   - isInBackground: The app state when the reading was taken.
+    ///   - newIsInBackground: The app state the reading came with, nil if it did not change.
+    mutating func noteCharging(_ isCharging: Bool, isInBackground: Bool, newIsInBackground: Bool?) {
+        guard isCharging, isInBackground, newIsInBackground != false else { return }
+        chargedWhileAway = true
     }
 }
 

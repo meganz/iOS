@@ -82,7 +82,7 @@ extension CameraUploadTelemetryState {
             var parameters = tally.context
             parameters["step"] = .string(kind.step)
             parameters["error_domain"] = .string(kind.errorDomain)
-            parameters["error_code"] = .int(kind.errorCode)
+            parameters["error_code"] = .category(kind.errorCode)
             parameters["media_type"] = .string(kind.mediaType)
             parameters["occurrences"] = .int(tally.occurrences)
             parameters["retry_occurrences"] = .int(tally.retryOccurrences)
@@ -93,7 +93,7 @@ extension CameraUploadTelemetryState {
             parameters["limit"] = .string(kind.limit)
             parameters["last_step"] = .string(kind.lastStep)
             parameters["error_domain"] = .string(kind.errorDomain)
-            parameters["error_code"] = .int(kind.errorCode)
+            parameters["error_code"] = .category(kind.errorCode)
             parameters["media_type"] = .string(kind.mediaType)
             parameters["files"] = .int(tally.files)
             parameters["failures_since_login_max"] = .int(tally.failuresSinceLoginMax)
