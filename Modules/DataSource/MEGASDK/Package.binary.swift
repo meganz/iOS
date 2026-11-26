@@ -49,13 +49,13 @@ let package = Package(
         ),
         .binaryTarget(
             name: "libmegasdk",
-            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261116.184839/libmegasdk.xcframework.20261116.184839.zip",
-            checksum: "767ec38ac8d603445f8d59eda78edee4e26024beb1f8c7cf62251be5233f7847"
+            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261126.152046/libmegasdk.xcframework.20261126.152046.zip",
+            checksum: "6f30a66e8a1d88345ae9d85c54ad8e8046bb03bc5992ea1d254a8538676e20d6"
         ),
         .binaryTarget(
             name: "libmegathirdparty",
-            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261116.184839/libmegathirdparty.xcframework.20261116.184839.zip",
-            checksum: "110a51c11d35503951f590617ad07fd8acc9a69435d66116124a6840ff5b2474"
+            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261126.152046/libmegathirdparty.xcframework.20261126.152046.zip",
+            checksum: "81d5b64807e899b2f94126e927b26f223f6d3ad8ce77f7547daf20b6d12fd6fc"
         )
     ],
     cxxLanguageStandard: .cxx17

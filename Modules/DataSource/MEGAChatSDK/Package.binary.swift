@@ -28,8 +28,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "libmegachatsdk",
-            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261116.184839/libmegachatsdk.xcframework.20261116.184839.zip",
-            checksum: "c431ee59bf7886871780b3e403678878f4ddf18354d192fd29605e2a9e3d780f"
+            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261126.152046/libmegachatsdk.xcframework.20261126.152046.zip",
+            checksum: "bafd9358a67b6a358a7696413b7c4d285253f8c3895b229217a6e09b61e4aba2"
         )
     ],
     cxxLanguageStandard: .cxx17

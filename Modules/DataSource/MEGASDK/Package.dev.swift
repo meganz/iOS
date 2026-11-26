@@ -84,8 +84,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "libmegathirdparty",
-            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261116.184839/libmegathirdparty.xcframework.20261116.184839.zip",
-            checksum: "110a51c11d35503951f590617ad07fd8acc9a69435d66116124a6840ff5b2474"
+            url: "https://artifactory.developers.mega.co.nz/artifactory/ios-mega/xcframework/20261126.152046/libmegathirdparty.xcframework.20261126.152046.zip",
+            checksum: "81d5b64807e899b2f94126e927b26f223f6d3ad8ce77f7547daf20b6d12fd6fc"
         )
     ],
     cxxLanguageStandard: .cxx17
