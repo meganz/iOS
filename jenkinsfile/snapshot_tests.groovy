@@ -1,7 +1,8 @@
 import groovy.transform.Field
 
 // Snapshot tests for the "Snapshot tests" stage in ios_build_status.groovy.
-// Load it, then call runSnapshotTests() in the stage and archiveSnapshotResults() in post.always.
+// Load it, keep the result of selectPackages(), pass it to runSnapshotTests() in the stage,
+// and call archiveSnapshotResults() in post.always.
 
 // A change under one of these paths can change every image, so it runs every snapshot package.
 @Field final List<String> SHARED_PATHS = [
@@ -13,8 +14,8 @@ import groovy.transform.Field
 
 // MARK: - Stage entry points
 
-def runSnapshotTests() {
-    def packages = selectPackages()
+// packages: null for every package, or the list from selectPackages().
+def runSnapshotTests(List packages) {
     if (packages != null && packages.isEmpty()) {
         echo "No snapshot package is affected. Snapshot tests are skipped."
         return

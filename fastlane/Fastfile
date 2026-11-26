@@ -288,8 +288,8 @@ platform :ios do
     end
   end
 
-  desc "Run unit tests for main app"
-  lane :run_tests_app do |options|
+  desc "Build the main app and its unit tests once. run_tests_app reuses this build."
+  lane :build_app_for_testing do |options|
     scan(
       workspace: WORKSPACE,
       scheme: SCHEME,
@@ -299,10 +299,30 @@ platform :ios do
       derived_data_path: "derivedData",
       code_coverage: true,
       xcodebuild_formatter: "xcbeautify",
+      # build-for-testing writes no result bundle unless it gets a path.
+      # The warning and error reports read the newest bundle in derivedData/Logs/Test.
+      xcargs: '-skipPackagePluginValidation -resultBundlePath derivedData/Logs/Test/Build-MEGA.xcresult',
+      build_for_testing: true
+    )
+  end
+
+  desc "Run unit tests for main app. build_app_for_testing must run first."
+  lane :run_tests_app do |options|
+    scan(
+      workspace: WORKSPACE,
+      scheme: SCHEME,
+      device: "iPhone 17 Pro",
+      cloned_source_packages_path: ENV['SWIFT_PACKAGES_PATH'],
+      disable_package_automatic_updates: true,
+      # build_app_for_testing already resolved the packages in this workspace.
+      skip_package_dependencies_resolution: true,
+      derived_data_path: "derivedData",
+      code_coverage: true,
+      xcodebuild_formatter: "xcbeautify",
       xcargs: '-skipPackagePluginValidation',
       parallel_testing: true,
       concurrent_workers: 2,
-      skip_build: true,
+      test_without_building: true,
       number_of_retries: 20,
       # Judge each test by its last attempt, like xcodebuild does.
       # A test that passes on retry must not fail the build.
@@ -322,7 +342,8 @@ platform :ios do
       code_coverage: true,
       xcodebuild_formatter: "xcbeautify",
       xcargs: '-skipPackagePluginValidation',
-      parallel_testing: true,
+      # No parallel_testing: true here. -parallel-testing-enabled YES overrides the test plan,
+      # and MEGAModulesTests.xctestplan turns parallel testing off for some targets.
       concurrent_workers: 2,
       skip_build: true,
       number_of_retries: 20,
@@ -333,6 +354,8 @@ platform :ios do
     # only_testing is a comma list of test targets. An empty list would run every test.
     only_testing = options[:only_testing].to_s.strip
     scan_options[:only_testing] = only_testing.split(",") unless only_testing.empty?
+    # Each parallel worker boots its own simulator clone. One or two targets run serially to skip that boot.
+    scan_options[:parallel_testing] = false if !only_testing.empty? && only_testing.split(",").size <= 2
     scan(scan_options)
   end
 

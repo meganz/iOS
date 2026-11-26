@@ -1,7 +1,7 @@
 import groovy.transform.Field
 
 // Benchmarks for the "Benchmarks" stage in ios_build_status.groovy.
-// Load it, call runBenchmarks() in the stage, then publishResults() in post.always.
+// Load it, set packages with selectPackages(), call runBenchmarks() in the stage, then publishResults() in post.always.
 // A package opts in with Tests/<package>Benchmarks/Limits.json. See Modules/Infrastracture/MEGABenchmark/README.md.
 
 @Field final String PACKAGES_FILE = 'benchmark_packages.txt'
@@ -15,14 +15,11 @@ import groovy.transform.Field
 
 // MARK: - Stage entry points
 
-// setup prepares the workspace. It runs only when at least one package is selected.
-def runBenchmarks(Closure setup) {
-    packages = selectPackages()
+def runBenchmarks() {
     if (packages.isEmpty()) {
         echo "No benchmark package is affected. Benchmarks are skipped."
         return
     }
-    setup()
 
     def failed = []
     def report = "## Benchmarks\n\nSimulator: ${SIMULATOR_NAME}, iOS ${SIMULATOR_OS}.\n\n"

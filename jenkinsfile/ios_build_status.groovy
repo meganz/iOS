@@ -13,6 +13,16 @@ import groovy.transform.Field
 // Loaded jenkinsfile/snapshot_tests.groovy. The stage and its post block share it.
 @Field def snapshotTests = null
 
+// Snapshot packages to test: null for every package. selectTests() sets it.
+@Field List snapshotPackages = []
+
+// The main app and the package tests run on two agents in parallel.
+// The branch that ends last posts the reports that combine both. See finishTestBranch().
+@Field int testBranchesExpected = 1
+@Field int testBranchesDone = 0
+@Field boolean mainAppFailed = false
+@Field boolean packagesFailed = false
+
 NODE_LABELS = 'mac-jenkins-slave-ios-xcode-26'
 
 def postWarningAboutFilesChanged(int maxNumberOfFilesAllowed) {
@@ -81,13 +91,24 @@ def runErrorParsingKit(String arguments = '') {
     }
 }
 
+// Writes outputs/warnings.md from the newest result bundle. A parser error is logged and never changes the build result.
+def runWarningParsingKit() {
+    if (!fileExists('derivedData/Logs/Test')) {
+        return
+    }
+    dir("scripts/WarningParsingKit/") {
+        def status = sh(script: 'swift run', returnStatus: true)
+        if (status != 0) {
+            echo "Warning: WarningParsingKit failed with exit code ${status}"
+        }
+    }
+}
+
 def postFlakyTests() {
     // Report only. Any problem here is logged and never changes the build result.
     try {
-        artifactStasher.unstashArtifact('swift-packages-flaky-tests')
-
-        def mainAppFlakyTests = fileExists('outputs/flaky_tests.md') ?
-                                    readFile('outputs/flaky_tests.md') : ''
+        def mainAppFlakyTests = fileExists('outputs/flaky_tests_main.md') ?
+                                    readFile('outputs/flaky_tests_main.md') : ''
         def packagesFlakyTests = fileExists('outputs/flaky_tests_packages.md') ?
                                     readFile('outputs/flaky_tests_packages.md') : ''
         if (!mainAppFlakyTests && !packagesFlakyTests) {
@@ -106,6 +127,76 @@ def postFlakyTests() {
     }
 }
 
+// Unstashes report files that another agent stashed. A branch that failed early stashes nothing.
+// The package stage stashes with artifactStasher, the main app stage with the plain stash step.
+def unstashReports(String name, boolean fromArtifactStasher) {
+    try {
+        if (fromArtifactStasher) {
+            artifactStasher.unstashArtifact(name)
+        } else {
+            unstash name
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "No ${name} files: ${e}"
+    }
+}
+
+// Renames the main app report files, so they keep their names in the workspace of the package tests.
+def stashMainAppReports() {
+    sh 'if [ -f outputs/errors.md ]; then mv outputs/errors.md outputs/errors_main.md; fi'
+    sh 'if [ -f outputs/flaky_tests.md ]; then mv outputs/flaky_tests.md outputs/flaky_tests_main.md; fi'
+    sh 'if [ -f fastlane/code_coverage.md ]; then mv fastlane/code_coverage.md fastlane/code_coverage_main.md; fi'
+    stash name: 'main-app-reports', allowEmpty: true,
+          includes: 'outputs/errors_main.md,outputs/flaky_tests_main.md,fastlane/code_coverage_main.md'
+}
+
+// Called in the cleanup block of each test branch, after the branch stashed its report files.
+// The branch that ends last posts the combined reports. Pipeline code between two steps runs without a break,
+// so the counter cannot change between the increment and the check.
+def finishTestBranch() {
+    testBranchesDone += 1
+    if (testBranchesDone < testBranchesExpected) {
+        echo "The other test branch posts the combined reports."
+        return
+    }
+    // Report only. Any problem here is logged and never changes the build result.
+    try {
+        envInjector.injectEnvs {
+            postCombinedTestReports()
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "Combined test reports failed: ${e}"
+    }
+}
+
+def postCombinedTestReports() {
+    unstashReports('main-app-reports', false)
+    unstashReports('swift-packages-errors', true)
+    unstashReports('swift-packages-flaky-tests', true)
+    unstashReports('swift-packages-coverage', true)
+
+    if (mainAppFailed || packagesFailed || currentBuild.currentResult != 'SUCCESS') {
+        statusNotifier.postFailure(":x: Build failed", env.MEGA_IOS_PROJECT_ID)
+        def mainAppErrors = fileExists('outputs/errors_main.md') ? readFile('outputs/errors_main.md') : ''
+        def packagesErrors = fileExists('outputs/errors_packages.md') ? readFile('outputs/errors_packages.md') : ''
+        def separator = (packagesErrors && mainAppErrors) ? '\n\n' : ''
+        writeFile file: 'outputs/errors.md', text: "${mainAppErrors}${separator}${packagesErrors}"
+        postErrors()
+    } else {
+        def mainCoverage = fileExists('fastlane/code_coverage_main.md') ? readFile('fastlane/code_coverage_main.md') : ''
+        def packagesCoverage = fileExists('fastlane/code_coverage_packages.md') ? readFile('fastlane/code_coverage_packages.md') : ''
+        writeFile file: 'fastlane/code_coverage.md', text: "${mainCoverage}${packagesCoverage}"
+        statusNotifier.postSuccess(":white_check_mark: Build status check succeeded", env.MEGA_IOS_PROJECT_ID)
+        postCoverageReportToMR()
+    }
+    // A flaky test does not fail the build, so it is reported on success too.
+    postFlakyTests()
+}
+
 def postAppSizeToMR() {
     executeFastlaneTask("post_app_size_to_mr")
 }
@@ -119,7 +210,6 @@ def postL10nLintReportToMR() {
     // Report only. Any problem here is logged and never changes the build result.
     try {
         withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
-            // This runs before setupProjectDependencies, so fastlane needs its gems here.
             sh "bundle install"
             def options = load('jenkinsfile/l10n_lint.groovy').runLocalizationCheck()
             if (options != null) {
@@ -130,6 +220,40 @@ def postL10nLintReportToMR() {
         throw e
     } catch (Exception e) {
         echo "Localization check failed: ${e}"
+    }
+}
+
+// Decides every test selection once, before the package, snapshot and benchmark tests start.
+// Keeps it in test_selection.json.
+// The package selector falls back to the full suite on an error. A benchmark or snapshot selector error
+// fails the main app build stage. A stage whose selection did not finish takes no agent.
+def selectTests() {
+    packageTests = load('jenkinsfile/package_tests.groovy')
+    benchmarks = load('jenkinsfile/benchmarks.groovy')
+    snapshotTests = load('jenkinsfile/snapshot_tests.groovy')
+
+    packageTests.selection = packageTests.selectPackageTests()
+    // Set before the other selectors run. If one of them throws, the package tests still run,
+    // and the combined report must wait for them.
+    testBranchesExpected = packageTests.selection.tests == 'NONE' ? 1 : 2
+    benchmarks.packages = benchmarks.selectPackages()
+    snapshotPackages = snapshotTests.selectPackages()
+
+    def selection = [
+        packageTests: packageTests.selection,
+        benchmarkPackages: benchmarks.packages,
+        snapshotPackages: snapshotPackages == null ? 'ALL' : snapshotPackages
+    ]
+    echo "Test selection: ${selection}"
+    // The file is for reading only. A problem here must not stop the build.
+    try {
+        def json = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(selection))
+        writeFile file: 'test_selection.json', text: json
+        archiveArtifacts artifacts: 'test_selection.json', allowEmptyArchive: true
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "Could not write test_selection.json: ${e}"
     }
 }
 
@@ -144,121 +268,315 @@ def setupProjectDependencies() {
     sh "bundle exec fastlane configure_sdk_and_chat_library use_cache:true"
 }
 
+
+// MARK: - Test stages that wait for the selection
+
+// The main app stage sets it when the selection ends, or when the stage ends without a selection.
+@Field boolean selectionDone = false
+
+// Waits without an agent, so a waiting stage never holds an agent.
+def waitForSelection() {
+    waitUntil {
+        selectionDone
+    }
+}
+
+def cleanWorkspace() {
+    cleanWs(
+        cleanWhenFailure: true,
+        cleanWhenAborted: true,
+        cleanWhenNotBuilt: true,
+        cleanWhenUnstable: true,
+        cleanWhenSuccess: true,
+        disableDeferredWipeout: true,
+        deleteDirs: true
+    )
+}
+
+// Report only. Any problem here is logged and never hides the error of the stage.
+def runReportStep(String name, Closure body) {
+    try {
+        body()
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "${name} failed: ${e}"
+    }
+}
+
+// Call it after waitForSelection().
+def runPackageTestsStage() {
+    if (packageTests == null || packageTests.selection.tests == 'NONE') {
+        echo "No package test is selected. The stage takes no agent."
+        return
+    }
+    node(NODE_LABELS) {
+        withCredentials([string(credentialsId: 'MEGA_IOS_PROJECT_ID', variable: 'MEGA_IOS_PROJECT_ID')]) {
+            Throwable failure = null
+            try {
+                checkout scm
+                // Includes the setup and the package build of a new workspace.
+                timeout(time: 45, unit: 'MINUTES') {
+                    gitlabCommitStatus(name: 'Swift Packages - Run Unit test and generate code coverage') {
+                        withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
+                            envInjector.injectEnvs {
+                                setupProjectDependencies()
+                                packageTests.runPackageTests()
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable e) {
+                failure = e
+                packagesFailed = true
+            }
+            try {
+                envInjector.injectEnvs {
+                    runReportStep('Package error report') {
+                        runErrorParsingKit()
+                        if (fileExists('outputs/flaky_tests.md')) {
+                            sh 'mv outputs/flaky_tests.md outputs/flaky_tests_packages.md'
+                            artifactStasher.stashArtifact('swift-packages-flaky-tests', 'outputs/flaky_tests_packages.md')
+                        }
+                        if (failure != null && fileExists('outputs/errors.md')) {
+                            sh 'mv outputs/errors.md outputs/errors_packages.md'
+                            artifactStasher.stashArtifact('swift-packages-errors', 'outputs/errors_packages.md')
+                        }
+                    }
+                    if (failure == null) {
+                        runReportStep('Package coverage report') {
+                            packageTests.reportPackageCoverage()
+                        }
+                    }
+                }
+                finishTestBranch()
+            } finally {
+                cleanWorkspace()
+            }
+            if (failure != null) {
+                throw failure
+            }
+        }
+    }
+}
+
+// Call it after waitForSelection().
+def runSnapshotTestsStage() {
+    if (snapshotTests == null || (snapshotPackages != null && snapshotPackages.isEmpty())) {
+        echo "No snapshot package is selected. The stage takes no agent."
+        return
+    }
+    node(NODE_LABELS) {
+        try {
+            checkout scm
+            // Includes the submodule checkout of a new workspace.
+            timeout(time: 30, unit: 'MINUTES') {
+                gitlabCommitStatus(name: 'Snapshot tests') {
+                    withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
+                        envInjector.injectEnvs {
+                            snapshotTests.runSnapshotTests(snapshotPackages)
+                        }
+                    }
+                }
+            }
+        } finally {
+            runReportStep('Snapshot archive') {
+                snapshotTests.archiveSnapshotResults()
+            }
+            cleanWorkspace()
+        }
+    }
+}
+
+// Call it after waitForSelection().
+def runBenchmarksStage() {
+    if (benchmarks == null || benchmarks.packages.isEmpty()) {
+        echo "No benchmark package is selected. The stage takes no agent."
+        return
+    }
+    node(NODE_LABELS) {
+        try {
+            checkout scm
+            // A change to the benchmark tooling runs every package. That takes about 30 min.
+            timeout(time: 50, unit: 'MINUTES') {
+                gitlabCommitStatus(name: 'Benchmarks') {
+                    withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
+                        envInjector.injectEnvs {
+                            setupProjectDependencies()
+                            benchmarks.runBenchmarks()
+                        }
+                    }
+                }
+            }
+        } finally {
+            runReportStep('Benchmark report') {
+                envInjector.injectEnvs {
+                    if (benchmarks.publishResults()) {
+                        postBenchmarkReportToMR()
+                    }
+                }
+            }
+            cleanWorkspace()
+        }
+    }
+}
+
 pipeline {
-    agent { label NODE_LABELS }
+    // Each stage takes its own Mac agent and never waits for a second one while it holds it.
+    // So builds cannot block each other.
+    agent none
     options {
-        timeout(time: 45, unit: 'MINUTES') 
+        // This limit includes the waits for Mac agents. The stages have their own limits.
+        timeout(time: 180, unit: 'MINUTES')
         gitLabConnection('GitLabConnection')
         gitlabCommitStatus(name: 'Jenkins')
         ansiColor('xterm')
         throttleJobProperty(
-            categories: ['ios-builds'],  
+            categories: ['ios-builds'],
             throttleEnabled: true,
-            throttleOption: 'category',  
+            throttleOption: 'category',
             maxConcurrentPerNode: 0,
             maxConcurrentTotal: 3
         )
     }
-    environment {
-        MEGA_IOS_PROJECT_ID = credentials('MEGA_IOS_PROJECT_ID')
-    }
-    post { 
+    post {
         failure {
-            script {
-                statusNotifier.postFailure(":x: Build failed", env.MEGA_IOS_PROJECT_ID)
-                dir("scripts/WarningParsingKit/") {
-                    sh 'swift run'
-                }
-                postBuildWarnings()
-                // ErrorParsingKit already ran in the always block, which runs before this block.
-                artifactStasher.unstashArtifact('swift-packages-errors')
-
-                def packagesErrors = fileExists('outputs/errors_packages.md') ? 
-                                        readFile('outputs/errors_packages.md') : ''
-                def mainAppErrors = fileExists('outputs/errors.md') ? 
-                                        readFile('outputs/errors.md') : ''
-                def separator = (packagesErrors && mainAppErrors) ? '\n\n' : ''
-                    
-                writeFile file: 'outputs/errors.md', 
-                         text: "${mainAppErrors}${separator}${packagesErrors}"
-                         
-                postErrors()
-            }
-            
             updateGitlabCommitStatus name: 'Jenkins', state: 'failed'
         }
         success {
-            script {
-                envInjector.injectEnvs {
-                    dir("scripts/CodeCoverageParserKit/") {
-                        sh 'swift run CodeCoverageParserKit --should-include-header true --targets \"MEGA.app,MEGAIntent.appex,MEGANotifications.appex,MEGAPicker.appex,MEGAPickerFileProvider.appex,MEGAWidgetExtension.appex\"'
-                    }
-                    artifactStasher.unstashArtifact('swift-packages-coverage')
-                    if (fileExists('fastlane/code_coverage_packages.md')) {
-                        def packagesCoverage = readFile('fastlane/code_coverage_packages.md')
-                        def mainCoverage = fileExists('fastlane/code_coverage.md') ? 
-                                           readFile('fastlane/code_coverage.md') : ''
-                        
-                        writeFile file: 'fastlane/code_coverage.md', 
-                                 text: "${mainCoverage}${packagesCoverage}"
-                    }
-                    dir("scripts/WarningParsingKit/") {
-                        sh 'swift run'
-                    }
-                    
-                    statusNotifier.postSuccess(":white_check_mark: Build status check succeeded", env.MEGA_IOS_PROJECT_ID)
-                    postBuildWarnings()
-                    postCoverageReportToMR()
-                    postAppSizeToMR()
-                }
-            }
-
             updateGitlabCommitStatus name: 'Jenkins', state: 'success'
         }
-        aborted {
-            script {
-                statusNotifier.postFailure(":x: Build aborted", env.MEGA_IOS_PROJECT_ID)
-            }
-        }
-        always {
-            script {
-                envInjector.injectEnvs {
-                    // Runs first, so an error in a later step cannot stop the error report of the failure block.
-                    // A flaky test does not fail the build, so it is reported on success too.
-                    runErrorParsingKit('--is-main-app-target true')
-                    postFlakyTests()
-                    postWarningAboutFilesChanged(10)
-                }
-            }
-        }
-        cleanup {
-            cleanWs(
-                cleanWhenFailure: true,
-                cleanWhenAborted: true,
-                cleanWhenNotBuilt: true,
-                cleanWhenUnstable: true,
-                cleanWhenSuccess: true,
-                disableDeferredWipeout: true,
-                deleteDirs: true
-            )
-        }
     }
+    // Only the main app stage starts with an agent. It decides the test selection while it builds the app.
+    // The other stages wait for the selection without an agent, and ask for one only when they have tests to run.
     stages {
-        stage('Run Unit tests') {
-            failFast false
+        stage('Tests') {
             parallel {
-                stage('Main app - Run Unit test and generate code coverage') {
-                    steps {
-                        gitlabCommitStatus(name: 'Main app - Run Unit test and generate code coverage') {
-                            withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
-                                script {
-                                    envInjector.injectEnvs {
-                                        sh "bash scripts/print_ci_environment.sh"
-                                        // Runs first so the MR comment arrives early without its own agent.
-                                        postL10nLintReportToMR()
-                                        setupProjectDependencies()
-                                        runUnitTestsStepReached = true
-                                        sh "bundle exec fastlane run_tests_app"
+                stage('Main app') {
+                    agent { label NODE_LABELS }
+                    environment {
+                        MEGA_IOS_PROJECT_ID = credentials('MEGA_IOS_PROJECT_ID')
+                    }
+                    post {
+                        always {
+                            script {
+                                // Releases the waiting stages also when this stage ends before the selection.
+                                selectionDone = true
+                                envInjector.injectEnvs {
+                                    runErrorParsingKit('--is-main-app-target true')
+                                    // The Build stage wrote outputs/warnings.md.
+                                    postBuildWarnings()
+                                    postWarningAboutFilesChanged(10)
+                                }
+                            }
+                        }
+                        success {
+                            script {
+                                envInjector.injectEnvs {
+                                    dir("scripts/CodeCoverageParserKit/") {
+                                        sh 'swift run CodeCoverageParserKit --should-include-header true --targets \"MEGA.app,MEGAIntent.appex,MEGANotifications.appex,MEGAPicker.appex,MEGAPickerFileProvider.appex,MEGAWidgetExtension.appex\"'
+                                    }
+                                    postAppSizeToMR()
+                                }
+                            }
+                        }
+                        failure {
+                            script {
+                                mainAppFailed = true
+                            }
+                        }
+                        aborted {
+                            script {
+                                mainAppFailed = true
+                                statusNotifier.postFailure(":x: Build aborted", env.MEGA_IOS_PROJECT_ID)
+                            }
+                        }
+                        cleanup {
+                            script {
+                                stashMainAppReports()
+                                finishTestBranch()
+                            }
+                            cleanWs(
+                                cleanWhenFailure: true,
+                                cleanWhenAborted: true,
+                                cleanWhenNotBuilt: true,
+                                cleanWhenUnstable: true,
+                                cleanWhenSuccess: true,
+                                disableDeferredWipeout: true,
+                                deleteDirs: true
+                            )
+                        }
+                    }
+                    // The nested stages share one workspace and run one after another.
+                    stages {
+                        stage('Setup') {
+                            options {
+                                timeout(time: 15, unit: 'MINUTES')
+                            }
+                            steps {
+                                withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
+                                    script {
+                                        envInjector.injectEnvs {
+                                            sh "bash scripts/print_ci_environment.sh"
+                                            setupProjectDependencies()
+                                            postL10nLintReportToMR()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        stage('Main app - Build for testing and select tests') {
+                            options {
+                                timeout(time: 30, unit: 'MINUTES')
+                            }
+                            steps {
+                                withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
+                                    script {
+                                        envInjector.injectEnvs {
+                                            // The build does not need the selection. The other stages wait for it.
+                                            parallel(
+                                                'Select tests': {
+                                                    try {
+                                                        selectTests()
+                                                    } finally {
+                                                        selectionDone = true
+                                                    }
+                                                },
+                                                'Build for testing': {
+                                                    gitlabCommitStatus(name: 'Main app - Build for testing') {
+                                                        runUnitTestsStepReached = true
+                                                        sh "bundle exec fastlane build_app_for_testing"
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            post {
+                                // The report kits read the newest result bundle in derivedData/Logs/Test.
+                                // The build bundle is the newest one only now. The test run writes a bundle without build warnings.
+                                always {
+                                    script {
+                                        envInjector.injectEnvs {
+                                            runWarningParsingKit()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        stage('Main app - Run Unit test and generate code coverage') {
+                            options {
+                                timeout(time: 30, unit: 'MINUTES')
+                            }
+                            steps {
+                                gitlabCommitStatus(name: 'Main app - Run Unit test and generate code coverage') {
+                                    withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
+                                        script {
+                                            envInjector.injectEnvs {
+                                                sh "bundle exec fastlane run_tests_app"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -266,135 +584,26 @@ pipeline {
                     }
                 }
                 stage('Swift Packages - Run Unit test and generate code coverage') {
-                    agent { label NODE_LABELS }
                     steps {
-                        gitlabCommitStatus(name: 'Swift Packages - Run Unit test and generate code coverage') {
-                            withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
-                                script {
-                                    envInjector.injectEnvs {
-                                        sh "bash scripts/print_ci_environment.sh"
-                                        setupProjectDependencies()
-                                        packageTests = load('jenkinsfile/package_tests.groovy')
-                                        packageTests.runPackageTests()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    post {
-                        // Jenkins runs always before failure, so failure can read outputs/errors.md.
-                        always {
-                            script {
-                                envInjector.injectEnvs {
-                                    runErrorParsingKit()
-                                    if (fileExists('outputs/flaky_tests.md')) {
-                                        sh 'cp outputs/flaky_tests.md outputs/flaky_tests_packages.md'
-                                        artifactStasher.stashArtifact('swift-packages-flaky-tests', 'outputs/flaky_tests_packages.md')
-                                    }
-                                }
-                            }
-                        }
-                        failure {
-                            script {
-                                envInjector.injectEnvs {
-                                    if (fileExists('outputs/errors.md')) {
-                                        sh 'cp outputs/errors.md outputs/errors_packages.md'
-                                        artifactStasher.stashArtifact('swift-packages-errors', 'outputs/errors_packages.md')
-                                    } else {
-                                        echo "Warning: outputs/errors.md not found in Swift Packages run unit tests stage"
-                                    } 
-                                }
-                            }
-                        }
-                        success {
-                            script {
-                                envInjector.injectEnvs {
-                                    packageTests.reportPackageCoverage()
-                                }
-                            }
-                        }
-                        cleanup {
-                            cleanWs(
-                                cleanWhenFailure: true,
-                                cleanWhenAborted: true,
-                                cleanWhenNotBuilt: true,
-                                cleanWhenUnstable: true,
-                                cleanWhenSuccess: true,
-                                disableDeferredWipeout: true,
-                                deleteDirs: true
-                            )
-                        }
-                    }
-                }
-                stage('Benchmarks') {
-                    agent { label NODE_LABELS }
-                    steps {
-                        gitlabCommitStatus(name: 'Benchmarks') {
-                            withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
-                                script {
-                                    envInjector.injectEnvs {
-                                        sh "bash scripts/print_ci_environment.sh"
-                                        benchmarks = load('jenkinsfile/benchmarks.groovy')
-                                        benchmarks.runBenchmarks { setupProjectDependencies() }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    post {
-                        always {
-                            script {
-                                envInjector.injectEnvs {
-                                    if (benchmarks != null && benchmarks.publishResults()) {
-                                        postBenchmarkReportToMR()
-                                    }
-                                }
-                            }
-                        }
-                        cleanup {
-                            cleanWs(
-                                cleanWhenFailure: true,
-                                cleanWhenAborted: true,
-                                cleanWhenNotBuilt: true,
-                                cleanWhenUnstable: true,
-                                cleanWhenSuccess: true,
-                                disableDeferredWipeout: true,
-                                deleteDirs: true
-                            )
+                        script {
+                            waitForSelection()
+                            runPackageTestsStage()
                         }
                     }
                 }
                 stage('Snapshot tests') {
-                    agent { label NODE_LABELS }
                     steps {
-                        gitlabCommitStatus(name: 'Snapshot tests') {
-                            withCredentials([gitUsernamePassword(credentialsId: 'Gitlab-Access-Token', gitToolName: 'Default')]) {
-                                script {
-                                    envInjector.injectEnvs {
-                                        sh "bash scripts/print_ci_environment.sh"
-                                        snapshotTests = load('jenkinsfile/snapshot_tests.groovy')
-                                        snapshotTests.runSnapshotTests()
-                                    }
-                                }
-                            }
+                        script {
+                            waitForSelection()
+                            runSnapshotTestsStage()
                         }
                     }
-                    post {
-                        always {
-                            script {
-                                snapshotTests?.archiveSnapshotResults()
-                            }
-                        }
-                        cleanup {
-                            cleanWs(
-                                cleanWhenFailure: true,
-                                cleanWhenAborted: true,
-                                cleanWhenNotBuilt: true,
-                                cleanWhenUnstable: true,
-                                cleanWhenSuccess: true,
-                                disableDeferredWipeout: true,
-                                deleteDirs: true
-                            )
+                }
+                stage('Benchmarks') {
+                    steps {
+                        script {
+                            waitForSelection()
+                            runBenchmarksStage()
                         }
                     }
                 }

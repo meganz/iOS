@@ -171,7 +171,7 @@
       }
     },
     {
-      "parallelizable" : true,
+      "parallelizable" : false,
       "target" : {
         "containerPath" : "container:Modules\/Features\/MEGAPDFViewer",
         "identifier" : "MEGAPDFViewerTests",
@@ -283,6 +283,7 @@
       }
     },
     {
+      "parallelizable" : true,
       "target" : {
         "containerPath" : "container:Modules\/Infrastracture\/MEGABenchmark",
         "identifier" : "MEGABenchmarkTests",

@@ -1,7 +1,8 @@
 import groovy.transform.Field
 
 // Package tests for the "Swift Packages" stage in ios_build_status.groovy.
-// Load it, then call runPackageTests() in the stage and reportPackageCoverage() in post.success.
+// Load it, set selection with selectPackageTests(), then call runPackageTests() in the stage
+// and reportPackageCoverage() in post.success.
 
 @Field final String SELECTION_FILE = 'package_test_selection.txt'
 @Field final String SELECTOR_STDERR_FILE = 'package_test_selector_stderr.txt'
@@ -16,7 +17,6 @@ import groovy.transform.Field
 // MARK: - Stage entry points
 
 def runPackageTests() {
-    selection = selectPackageTests()
     echo "Package test selection: ${selection.tests} (${selection.reason})"
 
     if (selection.tests == 'NONE') {
@@ -30,7 +30,7 @@ def runPackageTests() {
 
 def reportPackageCoverage() {
     if (selection.tests == 'NONE') {
-        // No tests ran, so there is no xcresult. The top-level success block still unstashes this.
+        // No tests ran, so there is no xcresult. The combined coverage report still unstashes this.
         writeFile file: COVERAGE_FILE, text: ''
         artifactStasher.stashArtifact('swift-packages-coverage', COVERAGE_FILE)
         return
