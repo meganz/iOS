@@ -49,7 +49,7 @@ struct ReleaseBranchManager {
         gitlabToken: String,
         projectID: String
     ) async throws -> [GitlabMR] {
-        let url = try makeURL(string: "\(gitlabBaseURL)/projects/\(projectID)/merge_requests?state=opened")
+        let url = try makeURL(string: "\(gitlabBaseURL)/projects/\(projectID)/merge_requests?state=opened&target_branch=master&per_page=100")
         let data = try await sendRequest(url: url, method: .get, token: .bearer(gitlabToken))
         return try decoder.decode([GitlabMR].self, from: data)
     }
